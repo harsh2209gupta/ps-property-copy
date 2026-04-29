@@ -1,0 +1,9 @@
+{
+  "name": "profile-panda-copy-ui",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local UI for copying Profile Panda properties from prod to staging.",
+  "scripts": {
+    "start": "node server/server.js"
+  }
+}
