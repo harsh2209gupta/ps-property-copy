@@ -80,6 +80,64 @@ function prettyPrint(value) {
   return JSON.stringify(value, null, 2);
 }
 
+function buildPropertyKey(property) {
+  return `${property.property}|${property.entity_type}|${property.context}|${property.feature || ""}`;
+}
+
+function describeEntityIdConfig(property) {
+  if ((property.entityIdField || "") === "compound") {
+    return property.compoundNote ? `compound (${property.compoundNote})` : "compound";
+  }
+  return `${property.entityIdField || "-"}${property.entityIdSuffix || ""}`;
+}
+
+function normalizeEntityIdInput(value) {
+  return String(value || "")
+    .replace(/\u00a0/g, " ")
+    .replace(/\uff0c/g, ",")
+    .split(/[,\n]/)
+    .map((fragment) => fragment.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join(",");
+}
+
+function buildFetchBatchPreview(data) {
+  return {
+    summary: data.summary,
+    results: data.results.map((result) => result.error
+      ? { entityId: result.entityId, error: result.error }
+      : {
+          entityId: result.entityId,
+          parseStrategy: result.parseStrategy,
+          parsedValue: result.parsedValue,
+          sourceStatusCode: result.sourceStatusCode,
+          tokenSource: result.sourceTokenSource,
+          requestPreview: result.requestPreview,
+          rawResponse: result.rawResponse,
+        }),
+  };
+}
+
+function buildCopyBatchPreview(data, side) {
+  return {
+    summary: data.summary,
+    results: data.results.map((result) => {
+      const preview = {
+        entityId: result.entityId,
+        success: result.success,
+      };
+      if (result.error) preview.error = result.error;
+      if (side === "source") {
+        preview.source = result.source || (data.usedManualValue ? "Source fetch skipped (manual override)." : null);
+      } else {
+        preview.target = result.target || null;
+      }
+      if (result.copiedValue !== undefined) preview.copiedValue = result.copiedValue;
+      return preview;
+    }),
+  };
+}
+
 function fillCurrentTimestamps() {
   const unixNow = Math.floor(Date.now() / 1000).toString();
   const farFuture = String(Math.floor(Date.now() / 1000) + 2000000000); // ~63 years
@@ -92,9 +150,12 @@ function fillCurrentTimestamps() {
 }
 
 function readForm() {
+  const normalizedEntityId = normalizeEntityIdInput(elements.entityId.value);
+  elements.entityId.value = normalizedEntityId;
+
   return {
     context: elements.context.value.trim(),
-    entity_id: elements.entityId.value.trim(),
+    entity_id: normalizedEntityId,
     entity_type: elements.entityType.value.trim(),
     endTime: elements.endTime.value.trim(),
     feature: elements.feature.value.trim(),
@@ -188,6 +249,21 @@ async function fetchSourceValue() {
   setResultState("Reading...", "idle");
   try {
     const data = await callApi("/api/get-property", "POST", readForm());
+
+    if (data.multiEntity) {
+      const fetchedCount = data.summary ? data.summary.fetched : 0;
+      const totalCount = data.summary ? data.summary.total : data.results.length;
+      const errorCount = data.summary ? data.summary.errors : Math.max(0, totalCount - fetchedCount);
+      elements.copiedValue.textContent = `Fetched ${fetchedCount} / ${totalCount} entity IDs.`;
+      elements.sourceResponse.textContent = prettyPrint(buildFetchBatchPreview(data));
+      elements.targetResponse.textContent = "No target request yet.";
+      setResultState(errorCount > 0 && fetchedCount === 0 ? "Failed" : (errorCount > 0 ? "Partial" : "Fetched"), errorCount > 0 && fetchedCount === 0 ? "bad" : "good");
+      showToast(errorCount > 0
+        ? `Fetched ${fetchedCount}/${totalCount} entity IDs. ${errorCount} failed.`
+        : `Fetched ${fetchedCount}/${totalCount} entity IDs.`);
+      return;
+    }
+
     const val = data.parsedValue === null || data.parsedValue === undefined || data.parsedValue === ""
       ? "(empty)"
       : data.parsedValue;
@@ -264,6 +340,22 @@ async function copyProperty() {
   try {
     const data = await callApi("/api/copy-property", "POST", form);
 
+    if (data.multiEntity) {
+      const successCount = data.summary ? data.summary.success : 0;
+      const totalCount = data.summary ? data.summary.total : data.results.length;
+      const errorCount = data.summary ? data.summary.errors : Math.max(0, totalCount - successCount);
+      elements.copiedValue.textContent = data.usedManualValue
+        ? `Copied to ${successCount} / ${totalCount} entity IDs (manual override).`
+        : `Copied to ${successCount} / ${totalCount} entity IDs.`;
+      elements.sourceResponse.textContent = prettyPrint(buildCopyBatchPreview(data, "source"));
+      elements.targetResponse.textContent = prettyPrint(buildCopyBatchPreview(data, "target"));
+      setResultState(errorCount > 0 && successCount === 0 ? "Failed" : (errorCount > 0 ? "Partial" : "Copied"), errorCount > 0 && successCount === 0 ? "bad" : "good");
+      showToast(errorCount > 0
+        ? `Copied ${successCount}/${totalCount} entity IDs. ${errorCount} failed.`
+        : `Copied ${successCount}/${totalCount} entity IDs.`);
+      return;
+    }
+
     if (data.success === false) {
       elements.targetResponse.textContent = prettyPrint(data.target);
       setResultState("Failed", "bad");
@@ -321,9 +413,13 @@ const bulkElements = {
 };
 
 async function bulkCopy() {
-  const userId = bulkElements.userId.value.trim();
-  const resId = bulkElements.resId.value.trim();
-  const chainId = bulkElements.chainId.value.trim();
+  const userId = normalizeEntityIdInput(bulkElements.userId.value);
+  const resId = normalizeEntityIdInput(bulkElements.resId.value);
+  const chainId = normalizeEntityIdInput(bulkElements.chainId.value);
+
+  bulkElements.userId.value = userId;
+  bulkElements.resId.value = resId;
+  bulkElements.chainId.value = chainId;
 
   if (!userId && !resId && !chainId) {
     showToast("Provide at least one ID (user, restaurant, or chain).", "error");
@@ -358,7 +454,8 @@ async function bulkCopy() {
     allResults.push(r);
     const pct = Math.max(5, Math.round((r.current / r.total) * 100));
     bulkElements.progressFill.style.width = pct + "%";
-    bulkElements.progressText.textContent = `${r.current} / ${r.total} — ${r.property} → ${r.status}`;
+    const entityIdLabel = r.entity_id ? ` [${r.entity_id}]` : "";
+    bulkElements.progressText.textContent = `${r.current} / ${r.total} — ${r.property}${entityIdLabel} → ${r.status}`;
   });
 
   evtSource.addEventListener("done", (e) => {
@@ -378,7 +475,7 @@ async function bulkCopy() {
       const cls = `row-${r.status}`;
       const statusIcon = r.status === "set" ? "&#10003;" : r.status === "skipped" ? "&#8212;" : "&#10007;";
       const detail = r.status === "set" ? "" : (r.reason || "");
-      return `<tr class="${cls}"><td>${r.property}</td><td>${r.entity_type}</td><td>${statusIcon} ${r.status.toUpperCase()}</td><td>${detail}</td></tr>`;
+      return `<tr class="${cls}"><td>${r.property}</td><td>${r.entity_type}</td><td>${r.entity_id || "-"}</td><td>${statusIcon} ${r.status.toUpperCase()}</td><td>${detail}</td></tr>`;
     }).join("");
 
     bulkElements.modal.style.display = "flex";
@@ -443,8 +540,10 @@ const syncLoading = document.querySelector("#sync-loading");
 const syncResults = document.querySelector("#sync-results");
 const syncSummary = document.querySelector("#sync-summary");
 const syncAddedSection = document.querySelector("#sync-added-section");
+const syncUpdatedSection = document.querySelector("#sync-updated-section");
 const syncRemovedSection = document.querySelector("#sync-removed-section");
 const syncAddedTbody = document.querySelector("#sync-added-tbody");
+const syncUpdatedTbody = document.querySelector("#sync-updated-tbody");
 const syncRemovedTbody = document.querySelector("#sync-removed-tbody");
 const syncNoChanges = document.querySelector("#sync-nochanges");
 const syncApplyBtn = document.querySelector("#sync-apply-btn");
@@ -475,11 +574,13 @@ function renderSyncResults(data) {
     `<span>Current: <strong>${data.currentCount}</strong></span>` +
     `<span>Scanned: <strong>${data.scannedCount}</strong></span>` +
     `<span class="stat set">New: <strong>${data.added.length}</strong></span>` +
+    `<span class="stat skipped">Updated: <strong>${(data.updated || []).length}</strong></span>` +
     `<span class="stat error">Removed: <strong>${data.removed.length}</strong></span>`;
 
-  if (data.added.length === 0 && data.removed.length === 0) {
+  if (data.added.length === 0 && data.removed.length === 0 && (data.updated || []).length === 0) {
     syncNoChanges.style.display = "block";
     syncAddedSection.style.display = "none";
+    syncUpdatedSection.style.display = "none";
     syncRemovedSection.style.display = "none";
     syncApplyBtn.style.display = "none";
     return;
@@ -496,10 +597,19 @@ function renderSyncResults(data) {
     syncAddedSection.style.display = "none";
   }
 
+  if ((data.updated || []).length > 0) {
+    syncUpdatedSection.style.display = "block";
+    syncUpdatedTbody.innerHTML = data.updated.map((entry, i) =>
+      `<tr class="sync-row-updated"><td><input type="checkbox" class="sync-cb sync-upd-cb" data-idx="${i}" checked /></td><td>${entry.scanned.property}</td><td>${entry.scanned.entity_type}</td><td>${entry.scanned.context}</td><td>${entry.scanned.feature || "-"}</td><td>${describeEntityIdConfig(entry.current)}</td><td>${describeEntityIdConfig(entry.scanned)}</td></tr>`
+    ).join("");
+  } else {
+    syncUpdatedSection.style.display = "none";
+  }
+
   if (data.removed.length > 0) {
     syncRemovedSection.style.display = "block";
     syncRemovedTbody.innerHTML = data.removed.map((p, i) =>
-      `<tr class="sync-row-removed"><td><input type="checkbox" class="sync-cb sync-rm-cb" data-idx="${i}" checked /></td><td>${p.property}</td><td>${p.entity_type}</td><td>${p.context}</td><td>${p.feature || "-"}</td><td>${p.entityIdField}</td></tr>`
+      `<tr class="sync-row-removed"><td><input type="checkbox" class="sync-cb sync-rm-cb" data-idx="${i}" checked /></td><td>${p.property}</td><td>${p.entity_type}</td><td>${p.context}</td><td>${p.feature || "-"}</td><td>${describeEntityIdConfig(p)}</td></tr>`
     ).join("");
   } else {
     syncRemovedSection.style.display = "none";
@@ -514,18 +624,32 @@ syncApplyBtn.addEventListener("click", async () => {
   // Determine which adds/removes are checked
   const addChecked = new Set();
   document.querySelectorAll(".sync-add-cb:checked").forEach(cb => addChecked.add(Number(cb.dataset.idx)));
+  const updChecked = new Set();
+  document.querySelectorAll(".sync-upd-cb:checked").forEach(cb => updChecked.add(Number(cb.dataset.idx)));
   const rmChecked = new Set();
   document.querySelectorAll(".sync-rm-cb:checked").forEach(cb => rmChecked.add(Number(cb.dataset.idx)));
 
-  // Build new properties list: current - checked removals + checked additions
+  // Build new properties list: current - checked removals, replace checked updates, then add checked additions.
   const rmKeys = new Set();
   lastScanData.removed.forEach((p, i) => {
-    if (rmChecked.has(i)) rmKeys.add(`${p.property}|${p.entity_type}|${p.context}|${p.feature}`);
+    if (rmChecked.has(i)) rmKeys.add(buildPropertyKey(p));
   });
 
-  const newProps = lastScanData.current.filter(p =>
-    !rmKeys.has(`${p.property}|${p.entity_type}|${p.context}|${p.feature}`)
-  );
+  const updateMap = new Map();
+  (lastScanData.updated || []).forEach((entry, i) => {
+    if (updChecked.has(i)) updateMap.set(buildPropertyKey(entry.current), entry.scanned);
+  });
+
+  const newProps = [];
+  lastScanData.current.forEach((property) => {
+    const key = buildPropertyKey(property);
+    if (rmKeys.has(key)) return;
+    if (updateMap.has(key)) {
+      newProps.push(updateMap.get(key));
+      return;
+    }
+    newProps.push(property);
+  });
 
   lastScanData.added.forEach((p, i) => {
     if (addChecked.has(i)) newProps.push(p);

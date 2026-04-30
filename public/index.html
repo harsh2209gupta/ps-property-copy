@@ -84,7 +84,7 @@
             </div>
             <div class="field">
               <label>Entity Id</label>
-              <input id="entity_id" type="text" />
+              <input id="entity_id" type="text" placeholder="e.g. 12345 or 12345,67890" />
             </div>
             <div class="field">
               <label>Context</label>
@@ -211,18 +211,18 @@
           <div class="bulk-page-form">
             <div class="bulk-page-field">
               <label>User ID</label>
-              <input id="bulk-user-id" type="text" placeholder="e.g. 12345678" />
-              <span class="field-hint">For user-entity properties (veg_score, promo_group, etc.)</span>
+              <input id="bulk-user-id" type="text" placeholder="e.g. 12345678 or 12345678,23456789" />
+              <span class="field-hint">For user-entity properties (veg_score, promo_group, etc.). Comma-separated values are supported.</span>
             </div>
             <div class="bulk-page-field">
               <label>Restaurant ID</label>
-              <input id="bulk-res-id" type="text" placeholder="e.g. 18394" />
-              <span class="field-hint">For restaurant-entity properties (hero_items, healthy_score, etc.)</span>
+              <input id="bulk-res-id" type="text" placeholder="e.g. 18394 or 18394,19482" />
+              <span class="field-hint">For restaurant-entity properties (hero_items, healthy_score, etc.). Comma-separated values are supported.</span>
             </div>
             <div class="bulk-page-field">
               <label>Chain ID</label>
-              <input id="bulk-chain-id" type="text" placeholder="e.g. 42" />
-              <span class="field-hint">For chain-entity properties (chain_features, addon_details, etc.)</span>
+              <input id="bulk-chain-id" type="text" placeholder="e.g. 42 or 42,84" />
+              <span class="field-hint">For chain-entity properties (chain_features, addon_details, etc.). Comma-separated values are supported.</span>
             </div>
           </div>
           <div class="bulk-server-row">
@@ -302,7 +302,7 @@
         <div class="modal-summary" id="bulk-modal-summary"></div>
         <div class="modal-table-wrap">
           <table class="modal-table" id="bulk-modal-table">
-            <thead><tr><th>Property</th><th>Entity Type</th><th>Status</th><th>Details</th></tr></thead>
+            <thead><tr><th>Property</th><th>Entity Type</th><th>Entity ID</th><th>Status</th><th>Details</th></tr></thead>
             <tbody id="bulk-modal-tbody"></tbody>
           </table>
         </div>
@@ -330,6 +330,11 @@
             <h4 style="margin:12px 0 6px;color:#22863a;">New Properties Found</h4>
             <table class="modal-table"><thead><tr><th></th><th>Property</th><th>Entity Type</th><th>Context</th><th>Feature</th><th>Source</th></tr></thead>
             <tbody id="sync-added-tbody"></tbody></table>
+          </div>
+          <div id="sync-updated-section" style="display:none;padding:0 16px;">
+            <h4 style="margin:12px 0 6px;color:#b08800;">Updated Property Metadata</h4>
+            <table class="modal-table"><thead><tr><th></th><th>Property</th><th>Entity Type</th><th>Context</th><th>Feature</th><th>Current ID</th><th>Repo ID</th></tr></thead>
+            <tbody id="sync-updated-tbody"></tbody></table>
           </div>
           <div id="sync-removed-section" style="display:none;padding:0 16px;">
             <h4 style="margin:12px 0 6px;color:#cb2431;">Properties Not Found in Repos</h4>

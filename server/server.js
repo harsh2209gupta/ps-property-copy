@@ -30,7 +30,8 @@ const MIME_TYPES = {
  * Each entry specifies property name, entity type, context, feature, and what entity ID field is needed.
  * Migration variants are listed as separate entries so BOTH get set.
  *
- * entityIdField: "user_id" | "res_id" | "chain_id" | "compound" (skip if compound and missing parts)
+ * entityIdField: "user_id" | "res_id" | "chain_id" | "compound"
+ * entityIdSuffix: optional suffix appended to the base ID (for example "_v2")
  */
 let PS_PROPERTIES = [
   { property: "o2_nrl_status_v2", entity_type: "user", context: "o2.experiments", feature: "", entityIdField: "user_id" },
@@ -40,7 +41,7 @@ let PS_PROPERTIES = [
   { property: "promo_group_v2", entity_type: "user", context: "o2.segments", feature: "", entityIdField: "user_id" },
   { property: "promo_propensity_v2", entity_type: "user", context: "o2.segments", feature: "", entityIdField: "user_id" },
   { property: "affluence_cohort", entity_type: "user", context: "o2.consumer_cohorts", feature: "", entityIdField: "user_id" },
-  { property: "promo_engine_feat", entity_type: "user", context: "o2.experiments", feature: "", entityIdField: "user_id" },
+  { property: "promo_engine_feat", entity_type: "user", context: "o2.experiments", feature: "", entityIdField: "user_id", entityIdSuffix: "_v2" },
   { property: "ever_promo_group", entity_type: "user", context: "o2.experiments", feature: "", entityIdField: "user_id" },
   { property: "all_eternal_zomato_accounts", entity_type: "user", context: "o2.segments", feature: "", entityIdField: "user_id" },
   { property: "repeat_cust_price_sensitivity_segment", entity_type: "user", context: "o2.segments", feature: "", entityIdField: "user_id" },
@@ -62,7 +63,7 @@ let PS_PROPERTIES = [
   { property: "res_dish_deboost_p1", entity_type: "res_dish", context: "o2.search", feature: "", entityIdField: "compound", compoundNote: "res_dish" },
   { property: "nfao_items", entity_type: "res_usersegment_mealtime", context: "o2.menu", feature: "priority", entityIdField: "compound", compoundNote: "res_usersegment_mealtime" },
   { property: "nfao_items_p1", entity_type: "restaurant", context: "o2.menu", feature: "", entityIdField: "res_id" },
-  { property: "cfo_v2", entity_type: "eid_etype", context: "o2.search", feature: "", entityIdField: "compound", compoundNote: "eid_etype" },
+  { property: "cfo_v2", entity_type: "eid_etype", context: "o2.search", feature: "", entityIdField: "chain_id", entityIdSuffix: "_chain" },
   { property: "hp_brand_rails", entity_type: "city_mealtime", context: "o2.user_recommendation", feature: "popular", entityIdField: "compound", compoundNote: "city_mealtime" },
   { property: "dish_category_mapping", entity_type: "dish", context: "o2.dish_taxonomy", feature: "", entityIdField: "compound", compoundNote: "dish entity - needs res_id + nameSlug" },
   { property: "res_slug_features", entity_type: "restaurant", context: "o2.menu", feature: "", entityIdField: "res_id" },
@@ -98,6 +99,7 @@ function persistPropertiesToDisk() {
       `feature: ${JSON.stringify(p.feature || "")}`,
       `entityIdField: ${JSON.stringify(p.entityIdField || "")}`,
     ];
+    if (p.entityIdSuffix) parts.push(`entityIdSuffix: ${JSON.stringify(p.entityIdSuffix)}`);
     if (p.compoundNote) parts.push(`compoundNote: ${JSON.stringify(p.compoundNote)}`);
     lines.push(`  { ${parts.join(", ")} },`);
   }
@@ -136,6 +138,16 @@ const REPO_PATHS = [
   { name: "menu-service", dir: path.resolve(__dirname, "../../../menu-service/pkg/profilestore/properties") },
 ];
 
+const ENTITY_ID_OVERRIDES = {
+  "promo_engine_feat|user|o2.experiments|": { entityIdField: "user_id", entityIdSuffix: "_v2" },
+  "restricted_reco_dishes|restaurant|o2.search|": { entityIdField: "chain_id" },
+  "cfo_v2|eid_etype|o2.search|": { entityIdField: "chain_id", entityIdSuffix: "_chain" },
+};
+
+function buildPropertyKey(prop) {
+  return `${prop.property}|${prop.entity_type}|${prop.context}|${prop.feature || ""}`;
+}
+
 function inferEntityIdField(entityType) {
   if (entityType === "user") return "user_id";
   if (entityType === "restaurant") return "res_id";
@@ -147,6 +159,121 @@ function inferCompoundNote(entityType) {
   const simpleTypes = ["user", "restaurant", "chain"];
   return simpleTypes.includes(entityType) ? "" : entityType;
 }
+
+function extractRequestField(block, fieldName) {
+  const line = String(block || "")
+    .split("\n")
+    .find((entry) => new RegExp(`^\\s*${fieldName}:`).test(entry));
+  if (!line) return "";
+  return line.slice(line.indexOf(":") + 1).trim().replace(/,$/, "").trim();
+}
+
+function extractEntityIdSuffix(entityIdExpr) {
+  const formatString = String(entityIdExpr || "").match(/fmt\.Sprintf\(\s*"([^"]+)"/)?.[1];
+  if (!formatString) return "";
+
+  const placeholders = formatString.match(/%[a-z]/gi) || [];
+  if (placeholders.length !== 1) return "";
+
+  return formatString.replace(/%[a-z]/i, "");
+}
+
+function inferEntityIdFieldFromExpression(entityIdExpr) {
+  const expr = String(entityIdExpr || "");
+  if (!expr) return "";
+
+  if (/\bdishId\b|\.dishId\b|\bnameSlug\b|\.nameSlug\b/i.test(expr)) {
+    return "compound";
+  }
+
+  const matches = [];
+  if (/\buserId\b|\.userId\b|\buser_id\b/i.test(expr)) matches.push("user_id");
+  if (/\bresId\b|\.resId\b|\bres_id\b/i.test(expr)) matches.push("res_id");
+  if (/\bchainId\b|\.chainId\b|\bchain_id\b|\.chain\b/i.test(expr)) matches.push("chain_id");
+
+  if (matches.length > 1) return "compound";
+  return matches[0] || "";
+}
+
+function inferEntityIdConfig(propertyMeta) {
+  const override = ENTITY_ID_OVERRIDES[buildPropertyKey(propertyMeta)];
+  if (override) {
+    return {
+      entityIdField: override.entityIdField,
+      entityIdSuffix: override.entityIdSuffix || "",
+      compoundNote: override.entityIdField === "compound"
+        ? (override.compoundNote || inferCompoundNote(propertyMeta.entity_type || ""))
+        : "",
+    };
+  }
+
+  const entityIdField = inferEntityIdFieldFromExpression(propertyMeta.entityIdExpr)
+    || inferEntityIdField(propertyMeta.entity_type || "");
+  const entityIdSuffix = entityIdField === "compound" ? "" : extractEntityIdSuffix(propertyMeta.entityIdExpr);
+
+  return {
+    entityIdField,
+    entityIdSuffix,
+    compoundNote: entityIdField === "compound" ? inferCompoundNote(propertyMeta.entity_type || "") : "",
+  };
+}
+
+function normalizePropertyEntry(propertyMeta) {
+  const base = {
+    property: propertyMeta.property || "",
+    entity_type: propertyMeta.entity_type || "",
+    context: propertyMeta.context || "",
+    feature: propertyMeta.feature || "",
+  };
+  const inferred = inferEntityIdConfig({ ...base, entityIdExpr: propertyMeta.entityIdExpr || "" });
+  const override = ENTITY_ID_OVERRIDES[buildPropertyKey(base)] || null;
+  const entityIdField = (override && override.entityIdField) || propertyMeta.entityIdField || inferred.entityIdField;
+  const entityIdSuffix = (override && override.entityIdSuffix !== undefined)
+    ? override.entityIdSuffix
+    : (propertyMeta.entityIdSuffix || inferred.entityIdSuffix || "");
+  const normalized = {
+    ...base,
+    entityIdField,
+    entityIdSuffix,
+  };
+
+  if (entityIdField === "compound") {
+    normalized.compoundNote = (override && override.compoundNote)
+      || propertyMeta.compoundNote
+      || inferred.compoundNote
+      || inferCompoundNote(base.entity_type);
+  }
+
+  if (propertyMeta.source) normalized.source = propertyMeta.source;
+  if (propertyMeta.sourceFile) normalized.sourceFile = propertyMeta.sourceFile;
+  return normalized;
+}
+
+function propertyMetadataDiffers(current, scanned) {
+  return current.entityIdField !== scanned.entityIdField
+    || (current.entityIdSuffix || "") !== (scanned.entityIdSuffix || "");
+}
+
+function resolveBulkEntityIds(prop, ids) {
+  if (prop.entityIdField === "compound") {
+    return { reason: `Compound entity (${prop.compoundNote})` };
+  }
+
+  let baseEntityIds = [];
+  if (prop.entityIdField === "user_id") baseEntityIds = ids.userIds;
+  else if (prop.entityIdField === "res_id") baseEntityIds = ids.resIds;
+  else if (prop.entityIdField === "chain_id") baseEntityIds = ids.chainIds;
+
+  if (!baseEntityIds || baseEntityIds.length === 0) {
+    return { reason: `Missing ${prop.entityIdField}` };
+  }
+
+  return {
+    entityIds: baseEntityIds.map((baseEntityId) => `${baseEntityId}${prop.entityIdSuffix || ""}`),
+  };
+}
+
+PS_PROPERTIES = PS_PROPERTIES.map((property) => normalizePropertyEntry(property));
 
 function collectGoFiles(dir) {
   const results = [];
@@ -348,12 +475,13 @@ function resolveRequestBlock(block, constMap) {
     if (constMap[raw]) return constMap[raw];
     return "";
   }
-  const entityType = resolveValue((block.match(/EntityType:\s*(.+?)[\s,}]/)?.[1]));
-  const context = resolveValue((block.match(/Context:\s*(.+?)[\s,}]/)?.[1]));
-  const property = resolveValue((block.match(/Property:\s*(.+?)[\s,}]/)?.[1]));
-  const feature = resolveValue((block.match(/Feature:\s*(.+?)[\s,}]/)?.[1]));
+  const entityType = resolveValue(extractRequestField(block, "EntityType"));
+  const context = resolveValue(extractRequestField(block, "Context"));
+  const property = resolveValue(extractRequestField(block, "Property"));
+  const feature = resolveValue(extractRequestField(block, "Feature"));
+  const entityIdExpr = extractRequestField(block, "EntityId");
   if (!property) return null;
-  return { property, entity_type: entityType, context, feature: feature || "" };
+  return { property, entity_type: entityType, context, feature: feature || "", entityIdExpr };
 }
 
 async function scanRepoProperties() {
@@ -372,30 +500,38 @@ async function scanRepoProperties() {
   const seen = new Set();
   const deduped = [];
   for (const s of allScanned) {
-    const key = `${s.property}|${s.entity_type}|${s.context}|${s.feature}`;
+    const normalized = normalizePropertyEntry(s);
+    const key = buildPropertyKey(normalized);
     if (!seen.has(key)) {
       seen.add(key);
-      deduped.push({
-        ...s,
-        entityIdField: inferEntityIdField(s.entity_type),
-        compoundNote: inferCompoundNote(s.entity_type),
-      });
+      deduped.push(normalized);
     }
   }
 
-  const currentKeys = new Set(PS_PROPERTIES.map(p => `${p.property}|${p.entity_type}|${p.context}|${p.feature}`));
-  const scannedKeys = new Set(deduped.map(p => `${p.property}|${p.entity_type}|${p.context}|${p.feature}`));
+  const current = PS_PROPERTIES.map((property) => normalizePropertyEntry(property));
+  const currentByKey = new Map(current.map((property) => [buildPropertyKey(property), property]));
+  const scannedByKey = new Map(deduped.map((property) => [buildPropertyKey(property), property]));
+  const currentKeys = new Set(currentByKey.keys());
+  const scannedKeys = new Set(scannedByKey.keys());
 
-  const added = deduped.filter(p => !currentKeys.has(`${p.property}|${p.entity_type}|${p.context}|${p.feature}`));
-  const removed = PS_PROPERTIES.filter(p => !scannedKeys.has(`${p.property}|${p.entity_type}|${p.context}|${p.feature}`));
+  const added = deduped.filter((property) => !currentKeys.has(buildPropertyKey(property)));
+  const removed = current.filter((property) => !scannedKeys.has(buildPropertyKey(property)));
+  const updated = deduped
+    .filter((property) => currentByKey.has(buildPropertyKey(property)))
+    .filter((property) => propertyMetadataDiffers(currentByKey.get(buildPropertyKey(property)), property))
+    .map((property) => ({
+      current: currentByKey.get(buildPropertyKey(property)),
+      scanned: property,
+    }));
 
   return {
     scanned: deduped,
-    current: PS_PROPERTIES.map(p => ({ ...p })),
+    current,
     added,
     removed,
+    updated,
     scannedCount: deduped.length,
-    currentCount: PS_PROPERTIES.length,
+    currentCount: current.length,
   };
 }
 
@@ -782,6 +918,7 @@ function findLikelyValue(input, depth = 0) {
     }
 
     // Fallback: check non-preferred keys for primitives only (don't recurse into objects)
+    const preferredKeys = valueKeys.concat(containerKeys);
     for (const [k, v] of Object.entries(input)) {
       if (preferredKeys.includes(k)) continue;
       if (["string", "number", "boolean"].includes(typeof v)) {
@@ -887,6 +1024,7 @@ function extractCsrfTokenFromHtml(html) {
 
 // CSRF token cache: keyed by forceserver value, expires after 5 minutes
 const csrfCache = { tokens: {}, maxAge: 5 * 60 * 1000 };
+const ADMIN_RETRY_DELAYS_MS = [1000, 2500];
 
 function getCachedCsrf(forceserver) {
   const key = forceserver || "__prod__";
@@ -898,6 +1036,11 @@ function getCachedCsrf(forceserver) {
 function setCachedCsrf(forceserver, token, tokenSource) {
   const key = forceserver || "__prod__";
   csrfCache.tokens[key] = { token, tokenSource, ts: Date.now() };
+}
+
+function clearCachedCsrf(forceserver) {
+  const key = forceserver || "__prod__";
+  delete csrfCache.tokens[key];
 }
 
 async function resolveCsrfToken({ forceserver, manualToken }) {
@@ -946,6 +1089,130 @@ async function resolveCsrfToken({ forceserver, manualToken }) {
   );
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPermanentAdminError(error) {
+  const message = String(error && error.message ? error.message : error || "");
+  return message.includes("No admin session loaded")
+    || message.startsWith("Missing required field:");
+}
+
+function getRetryDelayMs(attempt) {
+  return ADMIN_RETRY_DELAYS_MS[Math.min(attempt, ADMIN_RETRY_DELAYS_MS.length - 1)] || 0;
+}
+
+function getSourceRetryDecision(result, attempt) {
+  const statusCode = Number(result && result.response ? result.response.statusCode : 0);
+
+  if (statusCode === 429 || statusCode >= 500) {
+    return {
+      delayMs: getRetryDelayMs(attempt),
+      message: `source GET returned HTTP ${statusCode}`,
+    };
+  }
+
+  if (result && result.parsed && result.parsed.strategy === "error") {
+    return {
+      delayMs: getRetryDelayMs(attempt),
+      message: result.parsed.error || "source GET returned an admin error",
+    };
+  }
+
+  if (result && result.parsed && result.parsed.strategy === "unparsed") {
+    return {
+      delayMs: getRetryDelayMs(attempt),
+      message: "source GET returned an unparsed response",
+    };
+  }
+
+  if (
+    result &&
+    result.parsed &&
+    (result.parsed.value === null || result.parsed.value === undefined) &&
+    attempt === 0
+  ) {
+    return {
+      delayMs: 300,
+      message: "source GET returned no parsed value",
+    };
+  }
+
+  return null;
+}
+
+function getTargetRetryDecision(result, attempt) {
+  if (result && result.success) {
+    return null;
+  }
+
+  const statusCode = Number(result && result.response ? result.response.statusCode : 0);
+  const bodyJson = tryParseJson(result && result.response ? result.response.body : "");
+  const message = bodyJson.ok && bodyJson.value && bodyJson.value.message
+    ? bodyJson.value.message
+    : `target SET did not confirm success${statusCode ? ` (HTTP ${statusCode})` : ""}`;
+
+  return {
+    delayMs: getRetryDelayMs(attempt),
+    message,
+  };
+}
+
+async function withAdminRetries({ label, property, forceserver, manualToken, operation, getRetryDecision }) {
+  const maxAttempts = ADMIN_RETRY_DELAYS_MS.length + 1;
+  let lastError = null;
+  let lastResult = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let retryDecision = null;
+
+    try {
+      const result = await operation();
+      lastResult = result;
+      retryDecision = getRetryDecision ? getRetryDecision(result, attempt) : null;
+
+      if (!retryDecision || attempt === maxAttempts - 1) {
+        return result;
+      }
+
+      console.warn(
+        `[RETRY] ${label} for ${property} attempt ${attempt + 1}/${maxAttempts} failed: ${retryDecision.message}. Retrying in ${retryDecision.delayMs}ms.`
+      );
+    } catch (error) {
+      lastError = error;
+      const message = String(error && error.message ? error.message : error || "");
+
+      if (attempt === maxAttempts - 1 || isPermanentAdminError(error)) {
+        throw error;
+      }
+
+      retryDecision = {
+        delayMs: getRetryDelayMs(attempt),
+        message,
+      };
+
+      console.warn(
+        `[RETRY] ${label} for ${property} attempt ${attempt + 1}/${maxAttempts} errored: ${message}. Retrying in ${retryDecision.delayMs}ms.`
+      );
+    }
+
+    if (!manualToken) {
+      clearCachedCsrf(forceserver);
+    }
+
+    if (retryDecision.delayMs > 0) {
+      await sleep(retryDecision.delayMs);
+    }
+  }
+
+  if (lastError) {
+    throw lastError;
+  }
+
+  return lastResult;
+}
+
 function assertSessionPresent() {
   if (Object.keys(state.baseCookies).length === 0) {
     throw new Error(
@@ -969,6 +1236,31 @@ function normalizeSharedFields(payload) {
     entity_type: String(payload.entity_type || payload.entityType || "").trim(),
     feature: String(payload.feature || "").trim(),
     property: String(payload.property || "").trim(),
+  };
+}
+
+function parseEntityIdList(rawValue) {
+  const normalizedInput = String(rawValue || "")
+    .replace(/\u00a0/g, " ")
+    .replace(/\uff0c/g, ",");
+  const unique = new Set();
+  const entityIds = [];
+
+  for (const fragment of normalizedInput.split(/[,\n]/)) {
+    const trimmed = fragment.replace(/\s+/g, " ").trim();
+    if (!trimmed || unique.has(trimmed)) continue;
+    unique.add(trimmed);
+    entityIds.push(trimmed);
+  }
+
+  return entityIds;
+}
+
+function withEntityId(payload, entityId) {
+  return {
+    ...payload,
+    entity_id: entityId,
+    entityId,
   };
 }
 
@@ -1043,6 +1335,17 @@ async function fetchSourceProperty(payload) {
   };
 }
 
+async function fetchSourcePropertyWithRetry(payload) {
+  return withAdminRetries({
+    label: "Source GET",
+    property: payload.property || "(unknown property)",
+    forceserver: payload.sourceForceServer || "",
+    manualToken: String(payload.sourceCsrfToken || "").trim(),
+    operation: () => fetchSourceProperty(payload),
+    getRetryDecision: getSourceRetryDecision,
+  });
+}
+
 async function setTargetProperty(payload, valueToSet) {
   assertSessionPresent();
 
@@ -1095,6 +1398,17 @@ async function setTargetProperty(payload, valueToSet) {
     response,
     success: setSuccess,
   };
+}
+
+async function setTargetPropertyWithRetry(payload, valueToSet) {
+  return withAdminRetries({
+    label: "Target SET",
+    property: payload.property || "(unknown property)",
+    forceserver: payload.targetForceServer || "aa110",
+    manualToken: String(payload.targetCsrfToken || "").trim(),
+    operation: () => setTargetProperty(payload, valueToSet),
+    getRetryDecision: getTargetRetryDecision,
+  });
 }
 
 function maskCookieNames(cookieJar) {
@@ -1151,15 +1465,54 @@ async function routeApi(req, res, url) {
   if (req.method === "POST" && url.pathname === "/api/get-property") {
     try {
       const payload = await collectRequestBody(req);
-      const result = await fetchSourceProperty(payload);
+      const entityIds = parseEntityIdList(payload.entity_id || payload.entityId);
+
+      if (entityIds.length <= 1) {
+        const singlePayload = entityIds.length === 1 ? withEntityId(payload, entityIds[0]) : payload;
+        const result = await fetchSourcePropertyWithRetry(singlePayload);
+
+        json(res, 200, {
+          parsedValue: result.parsed.value,
+          parseStrategy: result.parsed.strategy,
+          rawResponse: result.response.body,
+          requestPreview: result.request,
+          sourceStatusCode: result.response.statusCode,
+          sourceTokenSource: result.csrfTokenSource,
+        });
+        return;
+      }
+
+      const results = [];
+      for (const entityId of entityIds) {
+        try {
+          const result = await fetchSourcePropertyWithRetry(withEntityId(payload, entityId));
+          results.push({
+            entityId,
+            parsedValue: result.parsed.value,
+            parseStrategy: result.parsed.strategy,
+            rawResponse: result.response.body,
+            requestPreview: result.request,
+            sourceStatusCode: result.response.statusCode,
+            sourceTokenSource: result.csrfTokenSource,
+          });
+        } catch (error) {
+          results.push({
+            entityId,
+            error: error.message,
+          });
+        }
+      }
+
+      const fetchedCount = results.filter((result) => !result.error).length;
 
       json(res, 200, {
-        parsedValue: result.parsed.value,
-        parseStrategy: result.parsed.strategy,
-        rawResponse: result.response.body,
-        requestPreview: result.request,
-        sourceStatusCode: result.response.statusCode,
-        sourceTokenSource: result.csrfTokenSource,
+        multiEntity: true,
+        results,
+        summary: {
+          total: results.length,
+          fetched: fetchedCount,
+          errors: results.length - fetchedCount,
+        },
       });
     } catch (error) {
       json(res, 400, {
@@ -1173,12 +1526,123 @@ async function routeApi(req, res, url) {
     try {
       const payload = await collectRequestBody(req);
       const manualValue = payload.manualValue === undefined ? "" : String(payload.manualValue);
+      const entityIds = parseEntityIdList(payload.entity_id || payload.entityId);
+
+      if (entityIds.length > 1) {
+        const results = [];
+
+        for (const entityId of entityIds) {
+          const entityPayload = withEntityId(payload, entityId);
+          let sourceResult = null;
+          let valueToSet = manualValue;
+
+          try {
+            if (!valueToSet) {
+              sourceResult = await fetchSourcePropertyWithRetry(entityPayload);
+
+              if (sourceResult.parsed.strategy === "error") {
+                throw new Error("Source GET failed: " + (sourceResult.parsed.error || "Unknown admin error"));
+              }
+
+              valueToSet = sourceResult.parsed.value;
+            }
+
+            if (valueToSet === null || valueToSet === undefined) {
+              throw new Error(
+                "Could not parse the source value automatically. Read the source first, inspect the raw response, or provide a manual override value."
+              );
+            }
+
+            const targetResult = await setTargetPropertyWithRetry(entityPayload, valueToSet);
+
+            if (!targetResult.success) {
+              const bodyJson = tryParseJson(targetResult.response.body);
+              const errMsg = (bodyJson.ok && bodyJson.value.message) ? bodyJson.value.message : targetResult.response.body.slice(0, 300);
+              results.push({
+                entityId,
+                copiedValue: valueToSet,
+                success: false,
+                error: "SET failed: " + errMsg,
+                source: sourceResult
+                  ? {
+                      parseStrategy: sourceResult.parsed.strategy,
+                      rawResponse: sourceResult.response.body,
+                      requestPreview: sourceResult.request,
+                      statusCode: sourceResult.response.statusCode,
+                      tokenSource: sourceResult.csrfTokenSource,
+                    }
+                  : null,
+                target: {
+                  rawResponse: targetResult.response.body,
+                  requestPreview: targetResult.request,
+                  statusCode: targetResult.response.statusCode,
+                  tokenSource: targetResult.csrfTokenSource,
+                },
+              });
+              continue;
+            }
+
+            results.push({
+              entityId,
+              copiedValue: valueToSet,
+              success: true,
+              source: sourceResult
+                ? {
+                    parseStrategy: sourceResult.parsed.strategy,
+                    rawResponse: sourceResult.response.body,
+                    requestPreview: sourceResult.request,
+                    statusCode: sourceResult.response.statusCode,
+                    tokenSource: sourceResult.csrfTokenSource,
+                  }
+                : null,
+              target: {
+                rawResponse: targetResult.response.body,
+                requestPreview: targetResult.request,
+                statusCode: targetResult.response.statusCode,
+                tokenSource: targetResult.csrfTokenSource,
+              },
+            });
+          } catch (error) {
+            results.push({
+              entityId,
+              copiedValue: valueToSet,
+              success: false,
+              error: error.message,
+              source: sourceResult
+                ? {
+                    parseStrategy: sourceResult.parsed.strategy,
+                    rawResponse: sourceResult.response.body,
+                    requestPreview: sourceResult.request,
+                    statusCode: sourceResult.response.statusCode,
+                    tokenSource: sourceResult.csrfTokenSource,
+                  }
+                : null,
+            });
+          }
+        }
+
+        const successCount = results.filter((result) => result.success).length;
+        json(res, 200, {
+          multiEntity: true,
+          success: successCount === results.length,
+          usedManualValue: Boolean(manualValue),
+          results,
+          summary: {
+            total: results.length,
+            success: successCount,
+            errors: results.length - successCount,
+          },
+        });
+        return;
+      }
+
+      const singlePayload = entityIds.length === 1 ? withEntityId(payload, entityIds[0]) : payload;
 
       let sourceResult = null;
       let valueToSet = manualValue;
 
       if (!valueToSet) {
-        sourceResult = await fetchSourceProperty(payload);
+        sourceResult = await fetchSourcePropertyWithRetry(singlePayload);
 
         // Check if the admin handler returned an error (e.g. value too large)
         if (sourceResult.parsed.strategy === "error") {
@@ -1194,7 +1658,7 @@ async function routeApi(req, res, url) {
         );
       }
 
-      const targetResult = await setTargetProperty(payload, valueToSet);
+      const targetResult = await setTargetPropertyWithRetry(singlePayload, valueToSet);
 
       if (!targetResult.success) {
         // Parse error message from response if possible
@@ -1260,13 +1724,26 @@ async function routeApi(req, res, url) {
   if (req.method === "GET" && url.pathname === "/api/bulk-copy-stream") {
     console.log("[BULK] SSE stream requested:", url.search);
     // SSE streaming bulk copy
-    const userId = url.searchParams.get("user_id") || "";
-    const resId = url.searchParams.get("res_id") || "";
-    const chainId = url.searchParams.get("chain_id") || "";
+    const userIds = parseEntityIdList(url.searchParams.get("user_id") || "");
+    const resIds = parseEntityIdList(url.searchParams.get("res_id") || "");
+    const chainIds = parseEntityIdList(url.searchParams.get("chain_id") || "");
     const targetServer = url.searchParams.get("target_server") || "aa110";
     const bulkStartTime = url.searchParams.get("start_time") || "";
     const bulkEndTime = url.searchParams.get("end_time") || "";
     const bulkTtl = url.searchParams.get("ttl") || "0";
+    const bulkItems = [];
+
+    for (const prop of PS_PROPERTIES) {
+      const entityResolution = resolveBulkEntityIds(prop, { userIds, resIds, chainIds });
+      if (!entityResolution.entityIds) {
+        bulkItems.push({ prop, reason: entityResolution.reason });
+        continue;
+      }
+
+      for (const entityId of entityResolution.entityIds) {
+        bulkItems.push({ prop, entityId });
+      }
+    }
 
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -1295,7 +1772,7 @@ async function routeApi(req, res, url) {
 
     // Pre-warm CSRF tokens for both prod and staging (2 fetches instead of ~100)
     try {
-      sendSSE("progress", { message: "Resolving CSRF tokens...", current: 0, total: PS_PROPERTIES.length });
+      sendSSE("progress", { message: "Resolving CSRF tokens...", current: 0, total: bulkItems.length });
       console.log("[BULK] Resolving prod CSRF token...");
       await resolveCsrfToken({ forceserver: "" });
       console.log("[BULK] Resolving staging CSRF token...");
@@ -1310,24 +1787,14 @@ async function routeApi(req, res, url) {
 
     const results = [];
     let processed = 0;
-    const total = PS_PROPERTIES.length;
+    const total = bulkItems.length;
 
-    for (const prop of PS_PROPERTIES) {
+    for (const item of bulkItems) {
       if (clientDisconnected) break;
-      let entityId = "";
-      if (prop.entityIdField === "user_id") entityId = userId;
-      else if (prop.entityIdField === "res_id") entityId = resId;
-      else if (prop.entityIdField === "chain_id") entityId = chainId;
-      else if (prop.entityIdField === "compound") {
-        const r = { property: prop.property, entity_type: prop.entity_type, status: "skipped", reason: `Compound entity (${prop.compoundNote})` };
-        results.push(r);
-        processed++;
-        sendSSE("result", { ...r, current: processed, total });
-        continue;
-      }
+      const prop = item.prop;
 
-      if (!entityId) {
-        const r = { property: prop.property, entity_type: prop.entity_type, status: "skipped", reason: `Missing ${prop.entityIdField}` };
+      if (!item.entityId) {
+        const r = { property: prop.property, entity_type: prop.entity_type, entity_id: "", status: "skipped", reason: item.reason };
         results.push(r);
         processed++;
         sendSSE("result", { ...r, current: processed, total });
@@ -1338,7 +1805,7 @@ async function routeApi(req, res, url) {
         const propPayload = {
           property: prop.property,
           entity_type: prop.entity_type,
-          entity_id: entityId,
+          entity_id: item.entityId,
           context: prop.context,
           feature: prop.feature,
           sourceForceServer: "",
@@ -1348,10 +1815,10 @@ async function routeApi(req, res, url) {
           ttl: bulkTtl,
         };
 
-        const sourceResult = await fetchSourceProperty(propPayload);
+        const sourceResult = await fetchSourcePropertyWithRetry(propPayload);
 
         if (sourceResult.parsed.strategy === "error") {
-          const r = { property: prop.property, entity_type: prop.entity_type, status: "error", reason: "Source GET failed: " + (sourceResult.parsed.error || "Unknown admin error") };
+          const r = { property: prop.property, entity_type: prop.entity_type, entity_id: item.entityId, status: "error", reason: "Source GET failed: " + (sourceResult.parsed.error || "Unknown admin error") };
           results.push(r);
           processed++;
           sendSSE("result", { ...r, current: processed, total });
@@ -1361,29 +1828,29 @@ async function routeApi(req, res, url) {
         const value = sourceResult.parsed.value;
 
         if (value === null || value === undefined) {
-          const r = { property: prop.property, entity_type: prop.entity_type, status: "skipped", reason: "No value on prod" };
+          const r = { property: prop.property, entity_type: prop.entity_type, entity_id: item.entityId, status: "skipped", reason: "No value on prod" };
           results.push(r);
           processed++;
           sendSSE("result", { ...r, current: processed, total });
           continue;
         }
 
-        const targetResult = await setTargetProperty(propPayload, value);
+        const targetResult = await setTargetPropertyWithRetry(propPayload, value);
         if (targetResult.success) {
-          const r = { property: prop.property, entity_type: prop.entity_type, status: "set" };
+          const r = { property: prop.property, entity_type: prop.entity_type, entity_id: item.entityId, status: "set" };
           results.push(r);
           processed++;
           sendSSE("result", { ...r, current: processed, total });
         } else {
           const bodyJson = tryParseJson(targetResult.response.body);
           const errMsg = (bodyJson.ok && bodyJson.value.message) ? bodyJson.value.message : "SET did not return success";
-          const r = { property: prop.property, entity_type: prop.entity_type, status: "error", reason: errMsg };
+          const r = { property: prop.property, entity_type: prop.entity_type, entity_id: item.entityId, status: "error", reason: errMsg };
           results.push(r);
           processed++;
           sendSSE("result", { ...r, current: processed, total });
         }
       } catch (err) {
-        const r = { property: prop.property, entity_type: prop.entity_type, status: "error", reason: err.message };
+        const r = { property: prop.property, entity_type: prop.entity_type, entity_id: item.entityId, status: "error", reason: err.message };
         results.push(r);
         processed++;
         sendSSE("result", { ...r, current: processed, total });
@@ -1418,14 +1885,7 @@ async function routeApi(req, res, url) {
       // Replace PS_PROPERTIES in memory
       PS_PROPERTIES.length = 0;
       for (const p of newProps) {
-        PS_PROPERTIES.push({
-          property: p.property || "",
-          entity_type: p.entity_type || "",
-          context: p.context || "",
-          feature: p.feature || "",
-          entityIdField: p.entityIdField || inferEntityIdField(p.entity_type || ""),
-          compoundNote: p.compoundNote || inferCompoundNote(p.entity_type || ""),
-        });
+        PS_PROPERTIES.push(normalizePropertyEntry(p));
       }
 
       // Persist to disk so changes survive restarts
